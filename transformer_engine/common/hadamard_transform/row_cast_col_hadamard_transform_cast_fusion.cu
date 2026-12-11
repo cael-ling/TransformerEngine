@@ -1411,6 +1411,22 @@ void nvte_quantize_with_hadamard_transform(const NVTETensor input, NVTETensor ou
   if (quant_config != nullptr) {
     quant_config_cpp = *reinterpret_cast<QuantizationConfig *>(quant_config);
   }
+  if (output_cpp.row_scaled_nvfp4) {
+    NVTE_CHECK(!quant_config_cpp.nvfp4_2d_quantization,
+               "Row-scaled NVFP4 quantization does not support 2D quantization.");
+    const Tensor &input_cpp = *convertNVTETensorCheck(input);
+    const Tensor &hadamard_matrix_cpp = *convertNVTETensorCheck(hadamard_matrix);
+    Tensor dummy_noop;
+    const Tensor *noop = quant_config_cpp.noop_tensor != nullptr
+                             ? convertNVTETensorCheck(quant_config_cpp.noop_tensor)
+                             : &dummy_noop;
+    dispatch::nvfp4::row_scaled::compute_amaxes(input_cpp, noop, &output_cpp, stream,
+                                                &hadamard_matrix_cpp);
+    dispatch::nvfp4::quantize_transpose</*use_2d_quantization=*/false,
+                                        /*apply_columnwise_rht=*/true>(
+        input_cpp, noop, &output_cpp, &quant_config_cpp, stream, &hadamard_matrix_cpp);
+    return;
+  }
   hadamard_transform_cast_fusion(*convertNVTETensorCheck(input), output_cpp,
                                  *convertNVTETensorCheck(hadamard_matrix), quant_config_cpp,
                                  stream);

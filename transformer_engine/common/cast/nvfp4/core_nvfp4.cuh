@@ -129,6 +129,47 @@ __device__ __forceinline__ uint32_t get_rbits(
 }
 #endif  // !__CUDACC_RTC__
 
+// RHT matrices are diag(signs) * H16 * 0.25 with H16 the Sylvester Hadamard matrix, whose first
+// column is all ones, so the signs are the signs of the first column.
+template <typename T>
+__device__ __forceinline__ uint16_t rht_sign_mask_from_matrix(const T *__restrict__ rht_matrix) {
+  uint16_t mask = 0;
+#pragma unroll
+  for (int r = 0; r < 16; ++r) {
+    mask |= static_cast<uint16_t>(static_cast<float>(rht_matrix[r * 16]) < 0.0f) << r;
+  }
+  return mask;
+}
+
+// 16-point RHT given by its sign mask, computed with a fast Walsh-Hadamard transform in FP32 and
+// rounded back to the input type.
+template <typename IType>
+__device__ __forceinline__ void apply_rht_16(IType (&v)[16], const uint16_t sign_mask) {
+  float x[16];
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    const float f = static_cast<float>(v[i]);
+    x[i] = ((sign_mask >> i) & 1) ? -f : f;
+  }
+#pragma unroll
+  for (int stride = 1; stride < 16; stride <<= 1) {
+#pragma unroll
+    for (int g = 0; g < 16; g += stride << 1) {
+#pragma unroll
+      for (int j = 0; j < stride; ++j) {
+        const float a = x[g + j];
+        const float b = x[g + j + stride];
+        x[g + j] = a + b;
+        x[g + j + stride] = a - b;
+      }
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    v[i] = static_cast<IType>(0.25f * x[i]);
+  }
+}
+
 #endif  // FP4_TYPE_SUPPORTED
 
 }  // namespace core

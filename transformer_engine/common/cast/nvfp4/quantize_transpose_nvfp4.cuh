@@ -286,11 +286,12 @@ static __global__ void fused_amax_zero_kernel(float *row_amax, const int rows, f
   }
 }
 
-template <bool DO_ROW, bool DO_COL>
+template <bool DO_ROW, bool DO_COL, bool APPLY_COL_RHT>
 __global__ void __launch_bounds__(FA_THREADS_NUM)
     compute_fused_amax_kernel(const __grid_constant__ CUtensorMap tensor_map_input,
                               float *__restrict__ row_amax_out, float *__restrict__ col_amax_out,
-                              const float *noop, const size_t rows, const size_t cols) {
+                              const float *noop, const size_t rows, const size_t cols,
+                              const __nv_bfloat16 *rht_matrix) {
 #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
   if (noop != nullptr && noop[0] == 1.0f) {
     return;
@@ -302,6 +303,7 @@ __global__ void __launch_bounds__(FA_THREADS_NUM)
 
   const bool leading_thread = (threadIdx.x == 0);
   const int tid = threadIdx.x;
+  const uint16_t rht_sign_mask = APPLY_COL_RHT ? core::rht_sign_mask_from_matrix(rht_matrix) : 0;
   const int block_offset_Y = blockIdx.y * FA_CHUNK_DIM_Y;
   const int block_offset_X = blockIdx.x * FA_CHUNK_DIM_X;
 
@@ -403,10 +405,26 @@ __global__ void __launch_bounds__(FA_THREADS_NUM)
     if constexpr (DO_COL) {
       if (stage_X == my_col_stage_X) {
         float local_max = col_partial;
+        if constexpr (APPLY_COL_RHT) {
 #pragma unroll
-        for (int e = 0; e < FA_TILE_DIM_Y; ++e) {
-          const IType v = sIn[buff_in][e][my_col_in_subtile];
-          local_max = fmaxf(local_max, fabsf(static_cast<float>(v)));
+          for (int blk = 0; blk < FA_TILE_DIM_Y / 16; ++blk) {
+            IType v[16];
+#pragma unroll
+            for (int e = 0; e < 16; ++e) {
+              v[e] = sIn[buff_in][blk * 16 + e][my_col_in_subtile];
+            }
+            core::apply_rht_16(v, rht_sign_mask);
+#pragma unroll
+            for (int e = 0; e < 16; ++e) {
+              local_max = fmaxf(local_max, fabsf(static_cast<float>(v[e])));
+            }
+          }
+        } else {
+#pragma unroll
+          for (int e = 0; e < FA_TILE_DIM_Y; ++e) {
+            const IType v = sIn[buff_in][e][my_col_in_subtile];
+            local_max = fmaxf(local_max, fabsf(static_cast<float>(v)));
+          }
         }
         col_partial = local_max;
       }
@@ -451,7 +469,7 @@ inline bool fused_amax_supported(const Tensor &input, const Tensor *output) {
 }
 
 inline void compute_fused_amax(const Tensor &input, const Tensor *noop, Tensor *output,
-                               cudaStream_t stream) {
+                               cudaStream_t stream, const Tensor *rht_matrix = nullptr) {
 #if FP4_TYPE_SUPPORTED
   using namespace row_scaled_amax_kernel;
 
@@ -488,10 +506,15 @@ inline void compute_fused_amax(const Tensor &input, const Tensor *noop, Tensor *
                   static_cast<unsigned>(rows / FA_CHUNK_DIM_Y), 1);
   const dim3 block(FA_THREADS_NUM, 1, 1);
 
-  auto kernel = compute_fused_amax_kernel<true, true>;
-  cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, dshmem_size);
-  kernel<<<grid, block, dshmem_size, stream>>>(tensor_map_input, row_amax_ptr, col_amax_ptr,
-                                               noop_ptr, rows, cols);
+  const bool apply_col_rht = rht_matrix != nullptr;
+  const auto *rht_matrix_ptr =
+      apply_col_rht ? reinterpret_cast<const __nv_bfloat16 *>(rht_matrix->data.dptr) : nullptr;
+  TRANSFORMER_ENGINE_SWITCH_CONDITION(apply_col_rht, APPLY_COL_RHT, {
+    auto kernel = compute_fused_amax_kernel<true, true, APPLY_COL_RHT>;
+    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, dshmem_size);
+    kernel<<<grid, block, dshmem_size, stream>>>(tensor_map_input, row_amax_ptr, col_amax_ptr,
+                                                 noop_ptr, rows, cols, rht_matrix_ptr);
+  });
   NVTE_CHECK_CUDA(cudaGetLastError());
 #else
   NVTE_ERROR("FP4 support requires CUDA 12.8+, but compile-time CUDA version is ", CUDA_VERSION);
@@ -501,8 +524,15 @@ inline void compute_fused_amax(const Tensor &input, const Tensor *noop, Tensor *
 namespace row_scaled {
 
 inline void compute_amaxes(const Tensor &input, const Tensor *noop, Tensor *output,
-                           cudaStream_t stream) {
-  if (output->has_data() && output->has_columnwise_data() && fused_amax_supported(input, output)) {
+                           cudaStream_t stream, const Tensor *rht_matrix = nullptr) {
+  if (rht_matrix != nullptr) {
+    NVTE_CHECK(
+        output->has_data() && output->has_columnwise_data() && fused_amax_supported(input, output),
+        "Row-scaled NVFP4 amax with columnwise RHT requires BF16 input, rowwise and "
+        "columnwise outputs, and both dims divisible by 128.");
+    compute_fused_amax(input, noop, output, stream, rht_matrix);
+  } else if (output->has_data() && output->has_columnwise_data() &&
+             fused_amax_supported(input, output)) {
     compute_fused_amax(input, noop, output, stream);
   } else {
     if (output->has_data()) {
@@ -1862,7 +1892,8 @@ void quantize_transpose_impl(const Tensor &input, const Tensor *noop, Tensor *ou
   }
 
   if (!use_2d_quantization && (input.dtype() == DType::kBFloat16)) {
-    quantize_transpose_tuned_1D<ScaleType>(input, noop, output, quant_config, stream);
+    quantize_transpose_tuned_1D<ScaleType>(input, noop, output, quant_config, stream,
+                                           apply_columnwise_rht ? rht_matrix : nullptr);
     return;
   }
 

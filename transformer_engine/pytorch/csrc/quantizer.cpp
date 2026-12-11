@@ -2664,10 +2664,13 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
     NVTE_CHECK(cols % 16 == 0, "Row-scaled NVFP4 quantization requires last dim divisible by 16.");
   }
 
-  // Restriction for the RHT cast fusion kernel because we are using MMA hardware for computing RHT
+  // Restriction for the RHT cast fusion kernel because we are using MMA hardware for computing RHT.
+  // Row-scaled NVFP4 fuses the RHT into its amax and cast kernels instead.
   const bool eligible_for_rht_cast_fusion =
-      !row_scaled_nvfp4 && input.dtype() == DType::kBFloat16 &&
-      NVFP4Quantizer::is_eligible_for_rht_cast_fusion(convertShape(input.shape()));
+      input.dtype() == DType::kBFloat16 &&
+      (row_scaled_nvfp4
+           ? rowwise_usage && columnwise_usage && rows % 128 == 0 && cols % 128 == 0
+           : NVFP4Quantizer::is_eligible_for_rht_cast_fusion(convertShape(input.shape())));
 
   // Stochastic rounding
   // When both rowwise and columnwise quantization are used with RHT,

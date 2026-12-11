@@ -184,25 +184,6 @@ compute_nvfp4_scaling_coefficient(const ScaleType decode_scale, const float glob
   }
 }
 
-// Rounds to BF16 to match the unfused RHT path.
-__device__ __forceinline__ void apply_rht_16(IType (&v)[SCALE_DIM],
-                                             const float *__restrict__ rht_matrix) {
-  float x[SCALE_DIM];
-#pragma unroll
-  for (int i = 0; i < SCALE_DIM; ++i) {
-    x[i] = static_cast<float>(v[i]);
-  }
-#pragma unroll
-  for (int c = 0; c < SCALE_DIM; ++c) {
-    float acc = 0.0f;
-#pragma unroll
-    for (int r = 0; r < SCALE_DIM; ++r) {
-      acc = fmaf(x[r], rht_matrix[r * SCALE_DIM + c], acc);
-    }
-    v[c] = static_cast<IType>(acc);
-  }
-}
-
 template <typename ScaleType, bool USE_STOCHASTIC_ROUNDING, bool USE_FAST_MATH,
           bool ROW_SCALED_NVFP4, bool APPLY_COLWISE_RHT = false>
 __device__ __forceinline__ void colwise_scaling(
@@ -210,7 +191,7 @@ __device__ __forceinline__ void colwise_scaling(
     ScaleType *__restrict__ sSFcolwise_ptr, const float S_enc_colwise, const int stage_Y,
     const int stage_X, const int buff_in, const int buff_out_tr, const float *amax_colwise_ptr,
     const size_t col_offset, const size_t cols, RNG_t &rng, uint4 &random_uint4, int &rnd_idx,
-    const float *rht_matrix = nullptr) {
+    const uint16_t rht_sign_mask = 0) {
   using scaling_coeff_type = typename SCALING_COEFFICIENT_TYPE<USE_FAST_MATH>::type;
 
   const auto &sIn2x = *reinterpret_cast<const IType2x3D *>(sIn_ptr);
@@ -249,8 +230,8 @@ __device__ __forceinline__ void colwise_scaling(
     }
   }
   if constexpr (APPLY_COLWISE_RHT) {
-    apply_rht_16(rIn[0], rht_matrix);
-    apply_rht_16(rIn[1], rht_matrix);
+    core::apply_rht_16(rIn[0], rht_sign_mask);
+    core::apply_rht_16(rIn[1], rht_sign_mask);
 #pragma unroll
     for (int i = 0; i < SCALE_DIM; ++i) {
       const IType2 elt_pair = {rIn[0][i], rIn[1][i]};
@@ -403,18 +384,21 @@ __device__ __forceinline__ void rowwise_scaling(
 }
 
 template <typename ScaleType, bool USE_STOCHASTIC_ROUNDING, bool USE_FAST_MATH, bool RETURN_ROWWISE,
-          bool RETURN_TRANSPOSE, bool ROW_SCALED_NVFP4>
+          bool RETURN_TRANSPOSE, bool ROW_SCALED_NVFP4, bool APPLY_COLWISE_RHT>
 __global__ void __launch_bounds__(THREADS_NUM) quantize_transpose_nvfp4_tuned_1D_kernel(
     const __grid_constant__ CUtensorMap tensor_map_input,
     const __grid_constant__ CUtensorMap tensor_map_output,
     const __grid_constant__ CUtensorMap tensor_map_output_t, ScaleType *const scales_ptr,
     ScaleType *const scales_t_ptr, const float *noop, const float *const amax_rowwise_ptr,
     const float *const amax_colwise_ptr, const size_t rows, const size_t cols,
-    const size_t scale_stride, const size_t scale_stride_t, const size_t *rng_state) {
+    const size_t scale_stride, const size_t scale_stride_t, const size_t *rng_state,
+    const IType *rht_matrix) {
 #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
   if (noop != nullptr && noop[0] == 1.0f) {
     return;
   }
+  const uint16_t rht_sign_mask =
+      APPLY_COLWISE_RHT ? core::rht_sign_mask_from_matrix(rht_matrix) : 0;
 
   const size_t rng_sequence =
       threadIdx.x + blockIdx.x * THREADS_NUM + blockIdx.y * gridDim.x * THREADS_NUM;
@@ -636,9 +620,11 @@ __global__ void __launch_bounds__(THREADS_NUM) quantize_transpose_nvfp4_tuned_1D
       }
 
       if constexpr (RETURN_TRANSPOSE) {
-        colwise_scaling<ScaleType, USE_STOCHASTIC_ROUNDING, USE_FAST_MATH, ROW_SCALED_NVFP4>(
-            sIn_ptr, sOut_tr_ptr, sSFcolwise_ptr, S_enc_colwise, stage_Y, stage_X, buff_in,
-            buff_out_tr, amax_colwise_ptr, block_offset_X, cols, rng, random_uint4, rnd_idx);
+        colwise_scaling<ScaleType, USE_STOCHASTIC_ROUNDING, USE_FAST_MATH, ROW_SCALED_NVFP4,
+                        APPLY_COLWISE_RHT>(sIn_ptr, sOut_tr_ptr, sSFcolwise_ptr, S_enc_colwise,
+                                           stage_Y, stage_X, buff_in, buff_out_tr, amax_colwise_ptr,
+                                           block_offset_X, cols, rng, random_uint4, rnd_idx,
+                                           rht_sign_mask);
       }
 
       // Wait for shared memory writes to be visible to TMA engine
@@ -740,8 +726,8 @@ __global__ void __launch_bounds__(THREADS_NUM) quantize_transpose_nvfp4_tuned_1D
 
 template <typename ScaleType>
 inline void quantize_transpose_tuned_1D(const Tensor &input, const Tensor *noop, Tensor *output,
-                                        const QuantizationConfig *quant_config,
-                                        cudaStream_t stream) {
+                                        const QuantizationConfig *quant_config, cudaStream_t stream,
+                                        const Tensor *rht_matrix = nullptr) {
 #if FP4_TYPE_SUPPORTED
   using namespace quantize_transpose_tuned_kernel;
   using namespace ptx;
@@ -754,6 +740,7 @@ inline void quantize_transpose_tuned_1D(const Tensor &input, const Tensor *noop,
   // Otherwise, it's not necesary to return the transposed data.
   const bool return_transpose = output->has_columnwise_data();
   const bool return_rowwise = output->has_data();
+  const bool apply_colwise_rht = rht_matrix != nullptr;
 
   checkCuDriverContext(stream);
   CheckNoopTensor(*noop, "cast_noop");
@@ -779,6 +766,16 @@ inline void quantize_transpose_tuned_1D(const Tensor &input, const Tensor *noop,
                "Row-scaled NVFP4 transpose quantization does not support disabling "
                "second-level scaling.");
   }
+
+  if (apply_colwise_rht) {
+    NVTE_CHECK(return_transpose, "Columnwise RHT requires columnwise output.");
+    NVTE_CHECK(rht_matrix->dtype() == DType::kBFloat16, "Columnwise RHT matrix must be BF16.");
+    NVTE_CHECK(
+        rht_matrix->dim() == 2 && rht_matrix->shape()[0] == 16 && rht_matrix->shape()[1] == 16,
+        "Columnwise RHT matrix must have shape [16, 16].");
+  }
+  const IType *rht_matrix_ptr =
+      apply_colwise_rht ? reinterpret_cast<const IType *>(rht_matrix->data.dptr) : nullptr;
 
   const auto [rows, cols] = input.flat_2d_dims();
 
@@ -866,19 +863,21 @@ inline void quantize_transpose_tuned_1D(const Tensor &input, const Tensor *noop,
               row_scaled_nvfp4, ROW_SCALED_NVFP4,
               TRANSFORMER_ENGINE_SWITCH_CONDITION(
                   return_rowwise, RETURN_ROWWISE,
-                  TRANSFORMER_ENGINE_SWITCH_CONDITION(return_transpose, RETURN_TRANSPOSE, {
-                    auto kernel = quantize_transpose_nvfp4_tuned_1D_kernel<
-                        ScaleType, USE_STOCHASTIC_ROUNDING, USE_FAST_MATH, RETURN_ROWWISE,
-                        RETURN_TRANSPOSE, ROW_SCALED_NVFP4>;
+                  TRANSFORMER_ENGINE_SWITCH_CONDITION(
+                      return_transpose, RETURN_TRANSPOSE,
+                      TRANSFORMER_ENGINE_SWITCH_CONDITION(apply_colwise_rht, APPLY_COLWISE_RHT, {
+                        auto kernel = quantize_transpose_nvfp4_tuned_1D_kernel<
+                            ScaleType, USE_STOCHASTIC_ROUNDING, USE_FAST_MATH, RETURN_ROWWISE,
+                            RETURN_TRANSPOSE, ROW_SCALED_NVFP4, APPLY_COLWISE_RHT>;
 
-                    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                         dshmem_size);
-                    kernel<<<grid, block_size, dshmem_size, stream>>>(
-                        tensor_map_input, tensor_map_output, tensor_map_output_transpose,
-                        scales_ptr, scales_transpose_ptr, noop_ptr, amax_rowwise_ptr,
-                        amax_colwise_ptr, rows, cols, scale_stride, scale_stride_transpose,
-                        rng_state);
-                  });););););
+                        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                             dshmem_size);
+                        kernel<<<grid, block_size, dshmem_size, stream>>>(
+                            tensor_map_input, tensor_map_output, tensor_map_output_transpose,
+                            scales_ptr, scales_transpose_ptr, noop_ptr, amax_rowwise_ptr,
+                            amax_colwise_ptr, rows, cols, scale_stride, scale_stride_transpose,
+                            rng_state, rht_matrix_ptr);
+                      }););););););
 #else
   NVTE_ERROR("FP4 support requires CUDA 12.8+, but compile-time CUDA version is ", CUDA_VERSION);
 #endif  // FP4_TYPE_SUPPORTED

@@ -119,15 +119,6 @@ __device__ __forceinline__ void group_compute_fused_amax_body(const CUtensorMap 
   const bool leading_thread = (threadIdx.x == 0);
   const int tid = threadIdx.x;
 
-  __shared__ float sRHT[APPLY_COL_RHT ? RHT_DIM * RHT_DIM : 1];
-  if constexpr (APPLY_COL_RHT) {
-    for (int i = tid; i < RHT_DIM * RHT_DIM; i += FA_THREADS_NUM) {
-      const int r = i / RHT_DIM;
-      const int c = i % RHT_DIM;
-      const bool negative = ((__popc(r & c) ^ (rht_sign_mask_t >> r)) & 1) != 0;
-      sRHT[i] = negative ? -0.25f : 0.25f;
-    }
-  }
   const int block_offset_Y = blockIdx.y * FA_CHUNK_DIM_Y;
   const int block_offset_X = blockIdx.x * FA_CHUNK_DIM_X;
   const int local_row = block_offset_Y - split_start + tid;
@@ -239,7 +230,7 @@ __device__ __forceinline__ void group_compute_fused_amax_body(const CUtensorMap 
             for (int e = 0; e < RHT_DIM; ++e) {
               v[e] = sIn[buff_in][blk * RHT_DIM + e][my_col_in_subtile];
             }
-            quantize_transpose_tuned_kernel::apply_rht_16(v, sRHT);
+            core::apply_rht_16(v, rht_sign_mask_t);
 #pragma unroll
             for (int e = 0; e < RHT_DIM; ++e) {
               local_max = fmaxf(local_max, fabsf(static_cast<float>(v[e])));
@@ -1437,12 +1428,8 @@ __device__ __forceinline__ void group_row_scaled_cast_body(
 #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
   constexpr bool ROW_SCALED_NVFP4 = true;
 
-  __shared__ float sRHT[APPLY_COLWISE_RHT ? SCALE_DIM * SCALE_DIM : 1];
-  if constexpr (APPLY_COLWISE_RHT) {
-    for (int i = threadIdx.x; i < SCALE_DIM * SCALE_DIM; i += THREADS_NUM) {
-      sRHT[i] = static_cast<float>(rht_matrix[i]);
-    }
-  }
+  const uint16_t rht_sign_mask =
+      APPLY_COLWISE_RHT ? core::rht_sign_mask_from_matrix(rht_matrix) : 0;
 
   const size_t rng_sequence =
       threadIdx.x + blockIdx.x * THREADS_NUM + blockIdx.y * gridDim.x * THREADS_NUM;
@@ -1567,7 +1554,7 @@ __device__ __forceinline__ void group_row_scaled_cast_body(
                       APPLY_COLWISE_RHT>(
           sIn_ptr, sOut_tr_ptr, sSFcolwise_ptr,
           /*S_enc_colwise=*/1.0f, stage_Y, stage_X, buff_in, buff_out_tr, col_amax_base,
-          static_cast<size_t>(block_offset_X), cols, rng, random_uint4, rnd_idx, sRHT);
+          static_cast<size_t>(block_offset_X), cols, rng, random_uint4, rnd_idx, rht_sign_mask);
     }
 
     // Make the encode-helper SMEM writes visible before the scatter.
